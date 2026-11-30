@@ -1,26 +1,24 @@
 Models rank:
-(last updated: 20261103-064327)
+(last updated: 2026-11-30 07:57:13)
 
 # OPENCODE GO
 
 The current strategy now is *default to use the opencode go subscription with the flash models* available (deepseek v4.1 flash as default).
 For the *big/pro models* (e.g. `pi rpi review phase IR#2`), use my *openrouter credits*.
 
-# OPENROUTER
-
-reference: <https://openrouter.ai/compare/z-ai/glm-5.3-flash/xiaomi/mimo-v2.6-flash/deepseek/deepseek-v4.1-flash-1017/qwen/qwen3.8-flash>
+> IMPORTANT: According to Matt Pocock, a model's dumb zone start between 120k to 150k. After that, there is too much in context for it to focus.
 
 ## Chosen Models
 
-- DEFAULT MODEL: **GLM 5.3 Flash (reasons: cheapest for INPUTS, fast)**
+- DEFAULT MODEL: **Deepseek V4.1 Flash**
 - REVIEW MODELS:
-    - #1: MiMo 2.6 Flash
-    - #2: MiMo 2.6 Pro
+    - #1: GLM 5.3
+    - #2: Hy4
 
 ## Current Options
 
-- Planning (pricing+quality order, cheapest first)...: MiMo 2.6 Pro, GLM 5.3, Qwen 3.8 Max (0902)
-- Coding (pricing order, cheapest first).............: GLM 5.3 Flash (cheapest for INPUTS), MiMo 2.6 Flash (cheapest for OUTPUTS), Qwen 3.8 Flash
+- Planning (pricing+quality order, cheapest first)...: Hy4, GLM 5.3, Qwen 4 Max
+- Coding (pricing order, cheapest first).............: GLM 5.3 Flash (cheapest for INPUTS), Deepseek V4.1 Flash
 
 ## Openrouter Specifics
 
