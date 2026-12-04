@@ -1,7 +1,7 @@
-Models rank:
-(last updated: 2026-11-30 07:57:13)
+# MODELS RANK
+(last updated: 2026-12-04 09:31:26)
 
-## Chosen Models
+## CHOSEN MODELS
 
 > IMPORTANT: According to Matt Pocock, a model's dumb zone start between 120k to 150k. After that, there is too much in context for it to focus.
 
@@ -15,11 +15,11 @@ Models rank:
     - #1: DEFAULT MODEL
     - #2: GLM 5.3 Flash
 
-## Current Options
+## CURRENT OPTIONS
 
 Check `<http://hermes-vm.saga-torino.ts.net:555/inbox/last-opencode-models-report.html>`
 
-## Openrouter Specifics
+## OPENROUTER SPECIFICS
 
 This is the strategy I got from a Reddit post:
 
