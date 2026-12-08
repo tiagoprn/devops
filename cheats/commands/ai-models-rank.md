@@ -1,5 +1,5 @@
 # MODELS RANK
-(last updated: 2026-12-04 09:31:26)
+(last updated: 2026-12-08 11:54:20)
 
 ## CHOSEN MODELS
 
@@ -9,7 +9,8 @@
 
 - *PLAN / REVIEW* MODELS:
     - #1: GLM 5.3
-    - #2: Kimi K3.1 Pro
+    - #2: MiniMax M4
+    - #3: Kimi K3.1 Pro
 
 - *CODE MODELS*:
     - #1: DEFAULT MODEL
