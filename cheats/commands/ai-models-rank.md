@@ -11,10 +11,12 @@
     - #1: GLM 5.3
     - #2: MiniMax M4
     - #3: Kimi K3.1 Pro
+    - #4: Step 5 (more requests/month than #2 and #3, but less AI index than them)
 
 - *CODE MODELS*:
     - #1: DEFAULT MODEL
-    - #2: GLM 5.3 Flash
+    - #2: MiniMax M3.1 Flash
+    - #3: GLM 5.3 Flash
 
 ## CURRENT OPTIONS
 
