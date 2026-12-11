@@ -325,3 +325,5 @@ find . -name "<pattern>" -type f -delete  # e.g. pattern: *.BKP.*
 # upgrade all python and rust/cargo related binaries/tools
 uv self update && uv tool upgrade --all && cargo install-update -a -g && pipx upgrade-all || /bin/true
 
+# mount FAT32 partition with write permissions
+sudo mount -t vfat -o rw,uid=$(id -u),gid=$(id -g),umask=022 <device> <mountpoint>
