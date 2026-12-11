@@ -35,3 +35,6 @@ ffmpeg -i <input-file.mp4> -vcodec libx264 -crf 23 -preset fast <output.mp4>
 
 # put text on a video (e.g. watermarks)
 ffmpeg -i <input.mp4> -vf "drawtext=text='<text>':fontcolor=white:fontsize=24:x=10:y=10"
+
+# convert all m4a audio files in the current directory to mp3
+for f in *.m4a; do ffmpeg -i "$f" -c:a libmp3lame -q:a 2 -map_metadata 0 "${f%.m4a}.mp3"; done
