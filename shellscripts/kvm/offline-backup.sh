@@ -326,6 +326,7 @@ backups_root="${BACKUP_MOUNT}/${vm_name}"
 backups_dir="${backups_root}/${timestamp}${backup_suffix:+.$backup_suffix}"
 [[ ! -e "$backups_dir" ]] || die "Backup destination already exists: $backups_dir"
 mkdir -p -- "$backups_dir" || die "Cannot create backup directory: $backups_dir"
+log_info "Created backup directory: $backups_dir"
 report_file="${backups_dir}/reports.log"
 report_save
 
