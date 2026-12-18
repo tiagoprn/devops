@@ -51,6 +51,76 @@ die() {
     exit 1
 }
 
+# Formats a duration in whole seconds as 35s, 7m36s or 1h02m05s.
+format_duration() {
+    local seconds="$1"
+    if ((seconds < 60)); then
+        printf '%ds' "$seconds"
+    elif ((seconds < 3600)); then
+        printf '%dm%02ds' "$((seconds / 60))" "$((seconds % 60))"
+    else
+        printf '%dh%02dm%02ds' "$((seconds / 3600))" "$(((seconds % 3600) / 60))" "$((seconds % 60))"
+    fi
+}
+
+# Starts timing a report step. Args: $1 = step name, $2 = detail.
+report_begin() {
+    report_step_name="$1"
+    report_step_detail="${2:-}"
+    report_step_start_epoch="$(date +%s)"
+}
+
+# Ends the current step, records its line and rewrites the report file.
+report_end() {
+    local end_epoch start_human end_human duration
+    end_epoch="$(date +%s)"
+    start_human="$(date -d "@$report_step_start_epoch" '+%Y-%m-%d %H:%M:%S')"
+    end_human="$(date -d "@$end_epoch" '+%Y-%m-%d %H:%M:%S')"
+    duration="$(format_duration $((end_epoch - report_step_start_epoch)))"
+    report_lines+=(
+        "$(printf '%-15s %-30s %-19s %-19s %s' \
+            "$report_step_name" "$report_step_detail" "$start_human" "$end_human" "$duration")"
+    )
+    report_save
+}
+
+# Renders the backup report to stdout.
+report_render() {
+    local started_human
+    started_human="$(date -d "@$report_start_epoch" '+%Y-%m-%d %H:%M:%S')"
+    printf '== offline-backup report ==\n'
+    printf 'vm: %s\n' "$vm_name"
+    printf 'backup: %s\n' "$timestamp"
+    printf 'started: %s\n\n' "$started_human"
+    printf '%-15s %-30s %-19s %-19s %s\n' 'step' 'detail' 'started' 'ended' 'duration'
+    if ((${#report_lines[@]} > 0)); then
+        printf '%s\n' "${report_lines[@]}"
+    fi
+}
+
+# Rewrites the report file once the backup directory exists.
+report_save() {
+    [[ -n "$report_file" ]] || return 0
+    if ! report_render > "$report_file"; then
+        printf 'WARNING: cannot write report to %s\n' "$report_file" >&2
+        report_file=""
+    fi
+}
+
+# Records the total backup duration row.
+report_total() {
+    local end_epoch start_human end_human duration
+    end_epoch="$(date +%s)"
+    start_human="$(date -d "@$report_start_epoch" '+%Y-%m-%d %H:%M:%S')"
+    end_human="$(date -d "@$end_epoch" '+%Y-%m-%d %H:%M:%S')"
+    duration="$(format_duration $((end_epoch - report_start_epoch)))"
+    report_lines+=(
+        "$(printf '%-15s %-30s %-19s %-19s %s' \
+            'total' "$vm_name @ $timestamp" "$start_human" "$end_human" "$duration")"
+    )
+    report_save
+}
+
 # Stops the VM if it is not already shut off and waits for the stopped state.
 # Args: $1 = VM name. Returns 1 on shutdown failure or timeout.
 stop_vm_if_running() {
@@ -114,6 +184,12 @@ select_vm_with_fzf() {
 vm_name=""
 backup_suffix=""
 backups_dir=""
+report_file=""
+report_start_epoch=0
+report_step_name=""
+report_step_detail=""
+report_step_start_epoch=0
+declare -a report_lines=()
 
 cleanup_on_error() {
     local exit_code=$?
@@ -147,18 +223,27 @@ fi
 [[ -z "$backup_suffix" || "$backup_suffix" =~ ^[A-Za-z0-9._-]+$ ]] ||
     die "Invalid backup suffix: $backup_suffix"
 
+report_start_epoch="$(date +%s)"
+
+report_begin validate_vm "$vm_name"
 log_info "Validating VM '$vm_name'..."
 virsh_cmd dominfo "$vm_name" > /dev/null 2>&1 || die "VM '$vm_name' not found"
+report_end
 
+report_begin check_mount "$BACKUP_MOUNT"
 log_info "Checking backup device is mounted at $BACKUP_MOUNT..."
 mountpoint -q "$BACKUP_MOUNT" ||
     die "Backup device is not mounted at $BACKUP_MOUNT (override with BACKUP_MOUNT=...)"
+report_end
 
+report_begin stop_vm "$vm_name"
 if ! stop_vm_if_running "$vm_name"; then
     vm_state="$(virsh_cmd domstate "$vm_name" 2>/dev/null || printf 'unknown')"
     die "VM '$vm_name' must be shut off (current state: $vm_state)"
 fi
+report_end
 
+report_begin discover_disks "$vm_name"
 log_info "Discovering disks..."
 if ! domblk_output="$(virsh_cmd domblklist "$vm_name" --details)"; then
     die "Failed to list disks for '$vm_name'"
@@ -188,7 +273,9 @@ while IFS= read -r disk_path; do
 done < <(awk 'NR > 2 && $1 == "file" && $2 == "disk" && $4 != "-" {print $4}' <<< "$domblk_output")
 
 ((${#disk_paths[@]} > 0)) || die "No file-backed disks found for VM '$vm_name'"
+report_end
 
+report_begin check_space "$BACKUP_MOUNT"
 log_info "Checking free space on $BACKUP_MOUNT..."
 required_kb=$SPACE_RESERVE_KB
 for disk_path in "${disk_paths[@]}"; do
@@ -199,13 +286,17 @@ avail_kb="$(df -Pk "$BACKUP_MOUNT" | awk 'NR == 2 {print $4}')"
 if ((avail_kb < required_kb)); then
     die "Not enough free space on $BACKUP_MOUNT: need ${required_kb} KiB, available ${avail_kb} KiB"
 fi
+report_end
 
 timestamp="$(date '+%Y%m%d.%H%M.%S')"
 backups_root="${BACKUP_MOUNT}/${vm_name}"
 backups_dir="${backups_root}/${timestamp}${backup_suffix:+.$backup_suffix}"
 [[ ! -e "$backups_dir" ]] || die "Backup destination already exists: $backups_dir"
 mkdir -p -- "$backups_dir" || die "Cannot create backup directory: $backups_dir"
+report_file="${backups_dir}/reports.log"
+report_save
 
+report_begin save_config "config.xml"
 log_info "Saving VM configuration..."
 if ! virsh_cmd dumpxml "$vm_name" > "$backups_dir/config.xml"; then
     die "Failed to dump XML for '$vm_name'"
@@ -215,33 +306,43 @@ fi
 : > "$backups_dir/disks.list"
 config_hash="$(sudo sha256sum -- "$backups_dir/config.xml" | awk '{print $1}')"
 printf '%s  %s\n' "$config_hash" "config.xml" >> "$backups_dir/sha256sums"
+report_end
 
 for i in "${!disk_paths[@]}"; do
     disk_path="${disk_paths[$i]}"
     backup_name="${disk_names[$i]}"
     backup_file="${backups_dir}/${backup_name}"
     log_info "Copying disk $disk_path -> $backup_file"
+    report_begin source_hash "$disk_path"
     log_info "Hashing source disk $disk_path with sha256sum (reads the whole image, may take minutes)..."
     source_hash="$(sudo sha256sum -- "$disk_path" | awk '{print $1}')"
     log_ok "Source hash computed for $disk_path"
+    report_end
+    report_begin copy "$backup_name"
     if ! sudo rsync -aS --progress -- "$disk_path" "$backup_file"; then
         die "rsync failed while copying $disk_path"
     fi
+    report_end
+    report_begin copy_verify "$backup_name"
     log_info "Verifying copied disk $backup_file with sha256sum (reads the whole image, may take minutes)..."
     copy_hash="$(sudo sha256sum -- "$backup_file" | awk '{print $1}')"
     [[ "$source_hash" == "$copy_hash" ]] || die "Checksum mismatch for $disk_path after copy"
     log_ok "Checksum verified for $backup_name"
+    report_end
     printf '%s\t%s\n' "$disk_path" "$backup_name" >> "$backups_dir/disks.list"
     printf '%s  %s\n' "$copy_hash" "$backup_name" >> "$backups_dir/sha256sums"
     if [[ "${disk_formats[$i]}" == "qcow2" ]]; then
+        report_begin qemu_check "$backup_name"
         log_info "Checking $backup_file with qemu-img check (reads the whole image, may take minutes)..."
         if ! check_output="$(sudo qemu-img check "$backup_file" 2>&1)"; then
             printf '%s\n' "$check_output" >&2
             die "qemu-img check failed for $backup_file"
         fi
+        report_end
     fi
 done
 
 printf 'vm=%s\ntimestamp=%s\n' "$vm_name" "$timestamp" > "$backups_dir/backup.complete"
+report_total
 log_ok "Backup complete: $backups_dir"
 ls -lh -- "$backups_dir"

@@ -54,6 +54,71 @@ die() {
     exit 1
 }
 
+# Formats a duration in whole seconds as 35s, 7m36s or 1h02m05s.
+format_duration() {
+    local seconds="$1"
+    if ((seconds < 60)); then
+        printf '%ds' "$seconds"
+    elif ((seconds < 3600)); then
+        printf '%dm%02ds' "$((seconds / 60))" "$((seconds % 60))"
+    else
+        printf '%dh%02dm%02ds' "$((seconds / 3600))" "$(((seconds % 3600) / 60))" "$((seconds % 60))"
+    fi
+}
+
+# Appends one line to the restore report; disables writing on first failure.
+report_write() {
+    local line="$1"
+    [[ -n "$report_file" ]] || return 0
+    if ! printf '%s\n' "$line" >> "$report_file"; then
+        printf 'WARNING: cannot write report to %s\n' "$report_file" >&2
+        report_file=""
+    fi
+}
+
+# Appends the per-run header block to the restore report.
+report_header() {
+    local started_human
+    started_human="$(date -d "@$report_start_epoch" '+%Y-%m-%d %H:%M:%S')"
+    report_write ""
+    report_write "== offline-restore report =="
+    report_write "vm: $vm_name"
+    report_write "backup: $backup_dir"
+    report_write "restore: $report_run_stamp"
+    report_write "started: $started_human"
+    report_write ""
+    report_write "$(printf '%-15s %-30s %-19s %-19s %s' 'step' 'detail' 'started' 'ended' 'duration')"
+}
+
+# Starts timing a report step. Args: $1 = step name, $2 = detail.
+report_begin() {
+    report_step_name="$1"
+    report_step_detail="${2:-}"
+    report_step_start_epoch="$(date +%s)"
+}
+
+# Ends the current step and appends its report line.
+report_end() {
+    local end_epoch start_human end_human duration
+    end_epoch="$(date +%s)"
+    start_human="$(date -d "@$report_step_start_epoch" '+%Y-%m-%d %H:%M:%S')"
+    end_human="$(date -d "@$end_epoch" '+%Y-%m-%d %H:%M:%S')"
+    duration="$(format_duration $((end_epoch - report_step_start_epoch)))"
+    report_write "$(printf '%-15s %-30s %-19s %-19s %s' \
+        "$report_step_name" "$report_step_detail" "$start_human" "$end_human" "$duration")"
+}
+
+# Appends the total restore duration row.
+report_total() {
+    local end_epoch start_human end_human duration
+    end_epoch="$(date +%s)"
+    start_human="$(date -d "@$report_start_epoch" '+%Y-%m-%d %H:%M:%S')"
+    end_human="$(date -d "@$end_epoch" '+%Y-%m-%d %H:%M:%S')"
+    duration="$(format_duration $((end_epoch - report_start_epoch)))"
+    report_write "$(printf '%-15s %-30s %-19s %-19s %s' \
+        'total' "$vm_name @ $report_run_stamp" "$start_human" "$end_human" "$duration")"
+}
+
 # Stops the VM if it is not already shut off and waits for the stopped state.
 # Args: $1 = VM name. Returns 1 on shutdown failure or timeout.
 stop_vm_if_running() {
@@ -139,6 +204,12 @@ trap cleanup_on_error EXIT
 
 vm_name=""
 backup_dir=""
+report_file=""
+report_run_stamp=""
+report_start_epoch=0
+report_step_name=""
+report_step_detail=""
+report_step_start_epoch=0
 
 while getopts ':n:b:h' option; do
     case "$option" in
@@ -175,11 +246,18 @@ fi
 backup_dir="$(cd -- "$backup_dir" && pwd)"
 [[ -f "$backup_dir/config.xml" ]] || die "Backup is missing config.xml: $backup_dir"
 
+report_file="${backup_dir}/restore-reports.log"
+report_run_stamp="$(date '+%Y%m%d.%H%M%S')"
+report_start_epoch="$(date +%s)"
+report_header
+
+report_begin validate_vm "$vm_name"
 log_info "Validating VM '$vm_name'..."
 vm_defined=false
 if virsh_cmd dominfo "$vm_name" > /dev/null 2>&1; then
     vm_defined=true
 fi
+report_end
 
 declare -a original_paths=()
 declare -a backup_names=()
@@ -191,11 +269,13 @@ if [[ -f "$backup_dir/disks.list" ]]; then
     [[ -s "$backup_dir/disks.list" ]] || die "Backup lists no disks: $backup_dir"
     [[ -f "$backup_dir/sha256sums" ]] || die "Backup is missing sha256sums: $backup_dir"
 
+    report_begin verify_backup "$backup_dir"
     log_info "Verifying backup checksums with sha256sum (reads every disk image, may take minutes)..."
     if ! (cd -- "$backup_dir" && sudo sha256sum --quiet -c sha256sums); then
         die "Backup checksum verification failed: $backup_dir"
     fi
     log_ok "Backup checksums verified"
+    report_end
 
     while read -r hash file_name; do
         [[ -n "${hash:-}" && -n "${file_name:-}" ]] || continue
@@ -230,6 +310,7 @@ for i in "${!original_paths[@]}"; do
     original_path="${original_paths[$i]}"
     backup_name="${backup_names[$i]}"
     backup_file="${backup_dir}/${backup_name}"
+    report_begin validate_disk "$backup_name"
     [[ -f "$backup_file" ]] || die "Backup disk file missing: $backup_file"
     if [[ -f "$backup_dir/disks.list" && -z "${expected_hashes[$backup_name]:-}" ]]; then
         die "No checksum recorded for $backup_name"
@@ -241,26 +322,31 @@ for i in "${!original_paths[@]}"; do
     fi
     disk_format="$(awk -F': ' '/^file format:/ {print $2; exit}' <<< "$disk_info")"
     disk_formats+=("$disk_format")
-    if [[ "$disk_format" == "qcow2" ]]; then
-        log_info "Checking $backup_file with qemu-img check (reads the whole image, may take minutes)..."
-        if ! check_output="$(sudo qemu-img check "$backup_file" 2>&1)"; then
-            printf '%s\n' "$check_output" >&2
-            die "qemu-img check failed for $backup_file"
-        fi
-    fi
     needed_kb="$(du -sk -- "$backup_file" | awk '{print $1}')"
     needed_kb=$((needed_kb + SPACE_RESERVE_KB))
     avail_kb="$(df -Pk "$dest_dir" | awk 'NR == 2 {print $4}')"
     if ((avail_kb < needed_kb)); then
         die "Not enough free space in $dest_dir: need ${needed_kb} KiB, available ${avail_kb} KiB"
     fi
+    report_end
+    if [[ "$disk_format" == "qcow2" ]]; then
+        report_begin qemu_check "$backup_name"
+        log_info "Checking $backup_file with qemu-img check (reads the whole image, may take minutes)..."
+        if ! check_output="$(sudo qemu-img check "$backup_file" 2>&1)"; then
+            printf '%s\n' "$check_output" >&2
+            die "qemu-img check failed for $backup_file"
+        fi
+        report_end
+    fi
 done
 
 if $vm_defined; then
+    report_begin stop_vm "$vm_name"
     if ! stop_vm_if_running "$vm_name"; then
         vm_state="$(virsh_cmd domstate "$vm_name" 2>/dev/null || printf 'unknown')"
         die "VM '$vm_name' must be shut off (current state: $vm_state)"
     fi
+    report_end
 fi
 
 timestamp="$(date '+%Y%m%d.%H%M%S')"
@@ -272,11 +358,14 @@ for i in "${!original_paths[@]}"; do
     backup_file="${backup_dir}/${backup_name}"
     expected_hash="${expected_hashes[$backup_name]:-}"
     temp_path="${original_path}.restore-tmp.${timestamp}"
+    report_begin restore_copy "$backup_name"
     log_info "Restoring $backup_name -> $original_path"
     if ! sudo rsync -aS --progress -- "$backup_file" "$temp_path"; then
         die "rsync failed while restoring $original_path"
     fi
+    report_end
     if [[ -n "$expected_hash" ]]; then
+        report_begin copy_verify "$backup_name"
         log_info "Verifying restored $backup_name with sha256sum (reads the whole image, may take minutes)..."
         temp_hash="$(sudo sha256sum -- "$temp_path" | awk '{print $1}')"
         if [[ "$temp_hash" != "$expected_hash" ]]; then
@@ -284,14 +373,18 @@ for i in "${!original_paths[@]}"; do
             die "Checksum mismatch after copy for $original_path"
         fi
         log_ok "Checksum verified for $original_path"
+        report_end
     elif [[ "${disk_formats[$i]}" == "qcow2" ]]; then
+        report_begin qemu_check "$backup_name"
         log_info "Checking $temp_path with qemu-img check (reads the whole image, may take minutes)..."
         if ! check_output="$(sudo qemu-img check "$temp_path" 2>&1)"; then
             sudo rm -f -- "$temp_path"
             printf '%s\n' "$check_output" >&2
             die "qemu-img check failed after copy for $temp_path"
         fi
+        report_end
     fi
+    report_begin swap_disk "$original_path"
     if [[ -e "$original_path" ]]; then
         previous_path="${original_path}.pre-restore.${timestamp}"
         sudo mv -- "$original_path" "$previous_path"
@@ -300,14 +393,18 @@ for i in "${!original_paths[@]}"; do
     fi
     sudo mv -- "$temp_path" "$original_path"
     log_ok "Restored $original_path"
+    report_end
 done
 
 if [[ "$vm_defined" == false ]]; then
+    report_begin define_vm "config.xml"
     log_info "Defining libvirt VM from $backup_dir/config.xml..."
     virsh_cmd define "$backup_dir/config.xml" > /dev/null || die "Restored disks, but virsh define failed"
+    report_end
 fi
 
 log_ok "Restore complete for VM '$vm_name'"
+report_total
 if ((${#previous_paths[@]} > 0)); then
     printf 'Previous disks kept as:\n'
     printf '  %s\n' "${previous_paths[@]}"
@@ -319,6 +416,7 @@ if command -v fzf > /dev/null 2>&1; then
         answer="No"
     fi
     if [[ "$answer" == "Yes" ]]; then
+        report_begin start_vm "$vm_name"
         log_info "Starting VM '$vm_name'..."
         if virsh_cmd start "$vm_name"; then
             log_ok "VM '$vm_name' started"
@@ -326,6 +424,7 @@ if command -v fzf > /dev/null 2>&1; then
         else
             printf 'ERROR: failed to start VM %s\n' "$vm_name" >&2
         fi
+        report_end
     fi
 fi
 if [[ "$started" == false ]]; then
