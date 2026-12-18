@@ -54,6 +54,12 @@ die() {
     exit 1
 }
 
+# Prints the console line for the next numbered step.
+log_step() {
+    step_current=$((step_current + 1))
+    log_info "[$step_current/$step_total] $*"
+}
+
 # Formats a duration in whole seconds as 35s, 7m36s or 1h02m05s.
 format_duration() {
     local seconds="$1"
@@ -207,6 +213,8 @@ backup_dir=""
 report_file=""
 report_run_stamp=""
 report_start_epoch=0
+step_current=0
+step_total=0
 report_step_name=""
 report_step_detail=""
 report_step_start_epoch=0
@@ -251,31 +259,16 @@ report_run_stamp="$(date '+%Y%m%d.%H%M%S')"
 report_start_epoch="$(date +%s)"
 report_header
 
-report_begin validate_vm "$vm_name"
-log_info "Validating VM '$vm_name'..."
-vm_defined=false
-if virsh_cmd dominfo "$vm_name" > /dev/null 2>&1; then
-    vm_defined=true
-fi
-report_end
-
 declare -a original_paths=()
 declare -a backup_names=()
 declare -A expected_hashes=()
+declare -a disk_formats=()
 
 if [[ -f "$backup_dir/disks.list" ]]; then
     [[ -f "$backup_dir/backup.complete" ]] ||
         die "Backup is incomplete (missing backup.complete): $backup_dir"
     [[ -s "$backup_dir/disks.list" ]] || die "Backup lists no disks: $backup_dir"
     [[ -f "$backup_dir/sha256sums" ]] || die "Backup is missing sha256sums: $backup_dir"
-
-    report_begin verify_backup "$backup_dir"
-    log_info "Verifying backup checksums with sha256sum (reads every disk image, may take minutes)..."
-    if ! (cd -- "$backup_dir" && sudo sha256sum --quiet -c sha256sums); then
-        die "Backup checksum verification failed: $backup_dir"
-    fi
-    log_ok "Backup checksums verified"
-    report_end
 
     while read -r hash file_name; do
         [[ -n "${hash:-}" && -n "${file_name:-}" ]] || continue
@@ -304,13 +297,55 @@ fi
 
 ((${#original_paths[@]} > 0)) || die "No disks found in backup: $backup_dir"
 
-declare -a disk_formats=()
-log_info "Validating disks and destination space..."
+# Counts the steps for this run from the resolved backup layout and formats.
+step_total=1
+if [[ -f "$backup_dir/disks.list" ]]; then
+    step_total=$((step_total + 1))
+fi
+for i in "${!original_paths[@]}"; do
+    backup_name="${backup_names[$i]}"
+    backup_file="${backup_dir}/${backup_name}"
+    disk_format=""
+    if disk_info="$(sudo qemu-img info -- "$backup_file" 2>/dev/null)"; then
+        disk_format="$(awk -F': ' '/^file format:/ {print $2; exit}' <<< "$disk_info")"
+    fi
+    step_total=$((step_total + 3))
+    if [[ "$disk_format" == "qcow2" ]]; then
+        step_total=$((step_total + 1))
+    fi
+    expected_hash="${expected_hashes[$backup_name]:-}"
+    if [[ -n "$expected_hash" ]]; then
+        step_total=$((step_total + 1))
+    elif [[ "$disk_format" == "qcow2" ]]; then
+        step_total=$((step_total + 1))
+    fi
+done
+step_total=$((step_total + 1))
+
+report_begin validate_vm "$vm_name"
+log_step "Validating VM '$vm_name'..."
+vm_defined=false
+if virsh_cmd dominfo "$vm_name" > /dev/null 2>&1; then
+    vm_defined=true
+fi
+report_end
+
+if [[ -f "$backup_dir/disks.list" ]]; then
+    report_begin verify_backup "$backup_dir"
+    log_step "Verifying backup checksums with sha256sum (reads every disk image, may take minutes)..."
+    if ! (cd -- "$backup_dir" && sudo sha256sum --quiet -c sha256sums); then
+        die "Backup checksum verification failed: $backup_dir"
+    fi
+    log_ok "Backup checksums verified"
+    report_end
+fi
+
 for i in "${!original_paths[@]}"; do
     original_path="${original_paths[$i]}"
     backup_name="${backup_names[$i]}"
     backup_file="${backup_dir}/${backup_name}"
     report_begin validate_disk "$backup_name"
+    log_step "Validating disk $backup_name and destination space..."
     [[ -f "$backup_file" ]] || die "Backup disk file missing: $backup_file"
     if [[ -f "$backup_dir/disks.list" && -z "${expected_hashes[$backup_name]:-}" ]]; then
         die "No checksum recorded for $backup_name"
@@ -331,7 +366,7 @@ for i in "${!original_paths[@]}"; do
     report_end
     if [[ "$disk_format" == "qcow2" ]]; then
         report_begin qemu_check "$backup_name"
-        log_info "Checking $backup_file with qemu-img check (reads the whole image, may take minutes)..."
+        log_step "Checking $backup_file with qemu-img check (reads the whole image, may take minutes)..."
         if ! check_output="$(sudo qemu-img check "$backup_file" 2>&1)"; then
             printf '%s\n' "$check_output" >&2
             die "qemu-img check failed for $backup_file"
@@ -342,6 +377,7 @@ done
 
 if $vm_defined; then
     report_begin stop_vm "$vm_name"
+    log_step "Stopping VM '$vm_name' if running..."
     if ! stop_vm_if_running "$vm_name"; then
         vm_state="$(virsh_cmd domstate "$vm_name" 2>/dev/null || printf 'unknown')"
         die "VM '$vm_name' must be shut off (current state: $vm_state)"
@@ -359,14 +395,14 @@ for i in "${!original_paths[@]}"; do
     expected_hash="${expected_hashes[$backup_name]:-}"
     temp_path="${original_path}.restore-tmp.${timestamp}"
     report_begin restore_copy "$backup_name"
-    log_info "Restoring $backup_name -> $original_path"
+    log_step "Restoring $backup_name -> $original_path"
     if ! sudo rsync -aS --progress -- "$backup_file" "$temp_path"; then
         die "rsync failed while restoring $original_path"
     fi
     report_end
     if [[ -n "$expected_hash" ]]; then
         report_begin copy_verify "$backup_name"
-        log_info "Verifying restored $backup_name with sha256sum (reads the whole image, may take minutes)..."
+        log_step "Verifying restored $backup_name with sha256sum (reads the whole image, may take minutes)..."
         temp_hash="$(sudo sha256sum -- "$temp_path" | awk '{print $1}')"
         if [[ "$temp_hash" != "$expected_hash" ]]; then
             sudo rm -f -- "$temp_path"
@@ -376,7 +412,7 @@ for i in "${!original_paths[@]}"; do
         report_end
     elif [[ "${disk_formats[$i]}" == "qcow2" ]]; then
         report_begin qemu_check "$backup_name"
-        log_info "Checking $temp_path with qemu-img check (reads the whole image, may take minutes)..."
+        log_step "Checking $temp_path with qemu-img check (reads the whole image, may take minutes)..."
         if ! check_output="$(sudo qemu-img check "$temp_path" 2>&1)"; then
             sudo rm -f -- "$temp_path"
             printf '%s\n' "$check_output" >&2
@@ -385,6 +421,7 @@ for i in "${!original_paths[@]}"; do
         report_end
     fi
     report_begin swap_disk "$original_path"
+    log_step "Swapping restored disk into $original_path"
     if [[ -e "$original_path" ]]; then
         previous_path="${original_path}.pre-restore.${timestamp}"
         sudo mv -- "$original_path" "$previous_path"
@@ -398,7 +435,7 @@ done
 
 if [[ "$vm_defined" == false ]]; then
     report_begin define_vm "config.xml"
-    log_info "Defining libvirt VM from $backup_dir/config.xml..."
+    log_step "Defining libvirt VM from $backup_dir/config.xml..."
     virsh_cmd define "$backup_dir/config.xml" > /dev/null || die "Restored disks, but virsh define failed"
     report_end
 fi

@@ -51,6 +51,12 @@ die() {
     exit 1
 }
 
+# Prints the console line for the next numbered step.
+log_step() {
+    step_current=$((step_current + 1))
+    log_info "[$step_current/$step_total] $*"
+}
+
 # Formats a duration in whole seconds as 35s, 7m36s or 1h02m05s.
 format_duration() {
     local seconds="$1"
@@ -181,10 +187,35 @@ select_vm_with_fzf() {
     awk '{print $1}' <<< "$vm_line"
 }
 
+# Counts the steps for this run from a read-only lookup.
+plan_backup_steps() {
+    local domblk
+    local path
+    local info
+    local format
+    step_total=6
+    if ! domblk="$(virsh_cmd domblklist "$vm_name" --details 2>/dev/null)"; then
+        return 0
+    fi
+    while IFS= read -r path; do
+        [[ -n "$path" ]] || continue
+        step_total=$((step_total + 3))
+        if info="$(sudo qemu-img info -- "$path" 2>/dev/null)"; then
+            format="$(awk -F': ' '/^file format:/ {print $2; exit}' <<< "$info")"
+            if [[ "$format" == "qcow2" ]]; then
+                step_total=$((step_total + 1))
+            fi
+        fi
+    done < <(awk 'NR > 2 && $1 == "file" && $2 == "disk" && $4 != "-" {print $4}' <<< "$domblk")
+    return 0
+}
+
 vm_name=""
 backup_suffix=""
 backups_dir=""
 report_file=""
+step_current=0
+step_total=0
 report_start_epoch=0
 report_step_name=""
 report_step_detail=""
@@ -223,20 +254,22 @@ fi
 [[ -z "$backup_suffix" || "$backup_suffix" =~ ^[A-Za-z0-9._-]+$ ]] ||
     die "Invalid backup suffix: $backup_suffix"
 
+plan_backup_steps
 report_start_epoch="$(date +%s)"
 
 report_begin validate_vm "$vm_name"
-log_info "Validating VM '$vm_name'..."
+log_step "Validating VM '$vm_name'..."
 virsh_cmd dominfo "$vm_name" > /dev/null 2>&1 || die "VM '$vm_name' not found"
 report_end
 
 report_begin check_mount "$BACKUP_MOUNT"
-log_info "Checking backup device is mounted at $BACKUP_MOUNT..."
+log_step "Checking backup device is mounted at $BACKUP_MOUNT..."
 mountpoint -q "$BACKUP_MOUNT" ||
     die "Backup device is not mounted at $BACKUP_MOUNT (override with BACKUP_MOUNT=...)"
 report_end
 
 report_begin stop_vm "$vm_name"
+log_step "Stopping VM '$vm_name' if running..."
 if ! stop_vm_if_running "$vm_name"; then
     vm_state="$(virsh_cmd domstate "$vm_name" 2>/dev/null || printf 'unknown')"
     die "VM '$vm_name' must be shut off (current state: $vm_state)"
@@ -244,7 +277,7 @@ fi
 report_end
 
 report_begin discover_disks "$vm_name"
-log_info "Discovering disks..."
+log_step "Discovering disks..."
 if ! domblk_output="$(virsh_cmd domblklist "$vm_name" --details)"; then
     die "Failed to list disks for '$vm_name'"
 fi
@@ -276,7 +309,7 @@ done < <(awk 'NR > 2 && $1 == "file" && $2 == "disk" && $4 != "-" {print $4}' <<
 report_end
 
 report_begin check_space "$BACKUP_MOUNT"
-log_info "Checking free space on $BACKUP_MOUNT..."
+log_step "Checking free space on $BACKUP_MOUNT..."
 required_kb=$SPACE_RESERVE_KB
 for disk_path in "${disk_paths[@]}"; do
     disk_kb="$(du -sk -- "$disk_path" | awk '{print $1}')"
@@ -297,7 +330,7 @@ report_file="${backups_dir}/reports.log"
 report_save
 
 report_begin save_config "config.xml"
-log_info "Saving VM configuration..."
+log_step "Saving VM configuration..."
 if ! virsh_cmd dumpxml "$vm_name" > "$backups_dir/config.xml"; then
     die "Failed to dump XML for '$vm_name'"
 fi
@@ -312,19 +345,19 @@ for i in "${!disk_paths[@]}"; do
     disk_path="${disk_paths[$i]}"
     backup_name="${disk_names[$i]}"
     backup_file="${backups_dir}/${backup_name}"
-    log_info "Copying disk $disk_path -> $backup_file"
     report_begin source_hash "$disk_path"
-    log_info "Hashing source disk $disk_path with sha256sum (reads the whole image, may take minutes)..."
+    log_step "Hashing source disk $disk_path with sha256sum (reads the whole image, may take minutes)..."
     source_hash="$(sudo sha256sum -- "$disk_path" | awk '{print $1}')"
     log_ok "Source hash computed for $disk_path"
     report_end
     report_begin copy "$backup_name"
+    log_step "Copying disk $disk_path -> $backup_file"
     if ! sudo rsync -aS --progress -- "$disk_path" "$backup_file"; then
         die "rsync failed while copying $disk_path"
     fi
     report_end
     report_begin copy_verify "$backup_name"
-    log_info "Verifying copied disk $backup_file with sha256sum (reads the whole image, may take minutes)..."
+    log_step "Verifying copied disk $backup_file with sha256sum (reads the whole image, may take minutes)..."
     copy_hash="$(sudo sha256sum -- "$backup_file" | awk '{print $1}')"
     [[ "$source_hash" == "$copy_hash" ]] || die "Checksum mismatch for $disk_path after copy"
     log_ok "Checksum verified for $backup_name"
@@ -333,7 +366,7 @@ for i in "${!disk_paths[@]}"; do
     printf '%s  %s\n' "$copy_hash" "$backup_name" >> "$backups_dir/sha256sums"
     if [[ "${disk_formats[$i]}" == "qcow2" ]]; then
         report_begin qemu_check "$backup_name"
-        log_info "Checking $backup_file with qemu-img check (reads the whole image, may take minutes)..."
+        log_step "Checking $backup_file with qemu-img check (reads the whole image, may take minutes)..."
         if ! check_output="$(sudo qemu-img check "$backup_file" 2>&1)"; then
             printf '%s\n' "$check_output" >&2
             die "qemu-img check failed for $backup_file"
