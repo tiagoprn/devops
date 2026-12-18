@@ -8,7 +8,8 @@
 # Without -n, the VM is selected interactively with fzf.
 #
 # Requirements:
-#   - The VM must be shut off.
+#   - If the VM is running, the script shuts it down gracefully and waits until
+#     it is shut off before copying anything.
 #   - The backup device must be mounted at $BACKUP_MOUNT (default: /media/temp).
 #   - Every file-backed disk must be a standalone image (no backing chain).
 #
@@ -24,6 +25,8 @@ readonly SCRIPT_NAME="${0##*/}"
 readonly BACKUP_MOUNT="${BACKUP_MOUNT:-/media/temp}"
 readonly VIRSH_URI="qemu:///system"
 readonly SPACE_RESERVE_KB=102400
+readonly SHUTDOWN_TIMEOUT_SECONDS=120
+readonly SHUTDOWN_POLL_SECONDS=5
 
 virsh_cmd() {
     sudo virsh -c "$VIRSH_URI" "$@"
@@ -46,6 +49,48 @@ log_ok() {
 die() {
     printf 'ERROR: %s\n' "$*" >&2
     exit 1
+}
+
+# Stops the VM if it is not already shut off and waits for the stopped state.
+# Args: $1 = VM name. Returns 1 on shutdown failure or timeout.
+stop_vm_if_running() {
+    local vm="$1"
+    local state
+    local deadline=$((SECONDS + SHUTDOWN_TIMEOUT_SECONDS))
+    if ! state="$(virsh_cmd domstate "$vm")"; then
+        return 1
+    fi
+    [[ "$state" == "shut off" ]] && return 0
+    local answer
+    if ! command -v fzf > /dev/null 2>&1; then
+        log_info "fzf is required to confirm shutdown of '$vm'"
+        return 1
+    fi
+    if ! answer="$(
+        printf 'No\nYes\n' | fzf --prompt "VM '$vm' is in state '$state'; shut it down now? "
+    )"; then
+        answer="No"
+    fi
+    if [[ "$answer" != "Yes" ]]; then
+        log_info "Shutdown of '$vm' declined"
+        return 1
+    fi
+    log_info "VM '$vm' is in state '$state'; shutting it down..."
+    if ! virsh_cmd shutdown "$vm"; then
+        return 1
+    fi
+    log_info "Waiting up to ${SHUTDOWN_TIMEOUT_SECONDS}s for '$vm' to shut off..."
+    while ((SECONDS < deadline)); do
+        if ! state="$(virsh_cmd domstate "$vm")"; then
+            return 1
+        fi
+        if [[ "$state" == "shut off" ]]; then
+            log_ok "VM '$vm' is shut off"
+            return 0
+        fi
+        sleep "$SHUTDOWN_POLL_SECONDS"
+    done
+    return 1
 }
 
 select_vm_with_fzf() {
@@ -104,12 +149,15 @@ fi
 
 log_info "Validating VM '$vm_name'..."
 virsh_cmd dominfo "$vm_name" > /dev/null 2>&1 || die "VM '$vm_name' not found"
-vm_state="$(virsh_cmd domstate "$vm_name")"
-[[ "$vm_state" == "shut off" ]] || die "VM '$vm_name' must be shut off (current state: $vm_state)"
 
 log_info "Checking backup device is mounted at $BACKUP_MOUNT..."
 mountpoint -q "$BACKUP_MOUNT" ||
     die "Backup device is not mounted at $BACKUP_MOUNT (override with BACKUP_MOUNT=...)"
+
+if ! stop_vm_if_running "$vm_name"; then
+    vm_state="$(virsh_cmd domstate "$vm_name" 2>/dev/null || printf 'unknown')"
+    die "VM '$vm_name' must be shut off (current state: $vm_state)"
+fi
 
 log_info "Discovering disks..."
 if ! domblk_output="$(virsh_cmd domblklist "$vm_name" --details)"; then
@@ -173,16 +221,20 @@ for i in "${!disk_paths[@]}"; do
     backup_name="${disk_names[$i]}"
     backup_file="${backups_dir}/${backup_name}"
     log_info "Copying disk $disk_path -> $backup_file"
+    log_info "Hashing source disk $disk_path with sha256sum (reads the whole image, may take minutes)..."
     source_hash="$(sudo sha256sum -- "$disk_path" | awk '{print $1}')"
+    log_ok "Source hash computed for $disk_path"
     if ! sudo rsync -aS --progress -- "$disk_path" "$backup_file"; then
         die "rsync failed while copying $disk_path"
     fi
+    log_info "Verifying copied disk $backup_file with sha256sum (reads the whole image, may take minutes)..."
     copy_hash="$(sudo sha256sum -- "$backup_file" | awk '{print $1}')"
     [[ "$source_hash" == "$copy_hash" ]] || die "Checksum mismatch for $disk_path after copy"
+    log_ok "Checksum verified for $backup_name"
     printf '%s\t%s\n' "$disk_path" "$backup_name" >> "$backups_dir/disks.list"
     printf '%s  %s\n' "$copy_hash" "$backup_name" >> "$backups_dir/sha256sums"
     if [[ "${disk_formats[$i]}" == "qcow2" ]]; then
-        log_info "Checking $backup_file with qemu-img check..."
+        log_info "Checking $backup_file with qemu-img check (reads the whole image, may take minutes)..."
         if ! check_output="$(sudo qemu-img check "$backup_file" 2>&1)"; then
             printf '%s\n' "$check_output" >&2
             die "qemu-img check failed for $backup_file"

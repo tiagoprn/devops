@@ -9,7 +9,10 @@
 # backups under $BACKUP_MOUNT. Without -n but with -b, the VM name is read
 # from config.xml.
 #
-# The VM must be shut off (or undefined). Every disk listed in the backup's
+# If the VM is running, the script shuts it down gracefully and waits until it
+# is shut off before touching any disk. The VM may also be undefined.
+# After a successful restore, fzf asks whether to start the VM now.
+# Every disk listed in the backup's
 # disks.list is verified, copied to a temporary file in its original directory,
 # verified again, and only then swapped in. The previous disk is kept as
 # <path>.pre-restore.<timestamp> instead of being overwritten or deleted.
@@ -24,6 +27,8 @@ readonly SCRIPT_NAME="${0##*/}"
 readonly BACKUP_MOUNT="${BACKUP_MOUNT:-/media/temp}"
 readonly VIRSH_URI="qemu:///system"
 readonly SPACE_RESERVE_KB=102400
+readonly SHUTDOWN_TIMEOUT_SECONDS=120
+readonly SHUTDOWN_POLL_SECONDS=5
 
 virsh_cmd() {
     sudo virsh -c "$VIRSH_URI" "$@"
@@ -47,6 +52,48 @@ log_ok() {
 die() {
     printf 'ERROR: %s\n' "$*" >&2
     exit 1
+}
+
+# Stops the VM if it is not already shut off and waits for the stopped state.
+# Args: $1 = VM name. Returns 1 on shutdown failure or timeout.
+stop_vm_if_running() {
+    local vm="$1"
+    local state
+    local deadline=$((SECONDS + SHUTDOWN_TIMEOUT_SECONDS))
+    if ! state="$(virsh_cmd domstate "$vm")"; then
+        return 1
+    fi
+    [[ "$state" == "shut off" ]] && return 0
+    local answer
+    if ! command -v fzf > /dev/null 2>&1; then
+        log_info "fzf is required to confirm shutdown of '$vm'"
+        return 1
+    fi
+    if ! answer="$(
+        printf 'No\nYes\n' | fzf --prompt "VM '$vm' is in state '$state'; shut it down now? "
+    )"; then
+        answer="No"
+    fi
+    if [[ "$answer" != "Yes" ]]; then
+        log_info "Shutdown of '$vm' declined"
+        return 1
+    fi
+    log_info "VM '$vm' is in state '$state'; shutting it down..."
+    if ! virsh_cmd shutdown "$vm"; then
+        return 1
+    fi
+    log_info "Waiting up to ${SHUTDOWN_TIMEOUT_SECONDS}s for '$vm' to shut off..."
+    while ((SECONDS < deadline)); do
+        if ! state="$(virsh_cmd domstate "$vm")"; then
+            return 1
+        fi
+        if [[ "$state" == "shut off" ]]; then
+            log_ok "VM '$vm' is shut off"
+            return 0
+        fi
+        sleep "$SHUTDOWN_POLL_SECONDS"
+    done
+    return 1
 }
 
 select_backup_with_fzf() {
@@ -132,9 +179,6 @@ log_info "Validating VM '$vm_name'..."
 vm_defined=false
 if virsh_cmd dominfo "$vm_name" > /dev/null 2>&1; then
     vm_defined=true
-    vm_state="$(virsh_cmd domstate "$vm_name")"
-    [[ "$vm_state" == "shut off" ]] ||
-        die "VM '$vm_name' must be shut off (current state: $vm_state)"
 fi
 
 declare -a original_paths=()
@@ -147,10 +191,11 @@ if [[ -f "$backup_dir/disks.list" ]]; then
     [[ -s "$backup_dir/disks.list" ]] || die "Backup lists no disks: $backup_dir"
     [[ -f "$backup_dir/sha256sums" ]] || die "Backup is missing sha256sums: $backup_dir"
 
-    log_info "Verifying backup checksums..."
+    log_info "Verifying backup checksums with sha256sum (reads every disk image, may take minutes)..."
     if ! (cd -- "$backup_dir" && sudo sha256sum --quiet -c sha256sums); then
         die "Backup checksum verification failed: $backup_dir"
     fi
+    log_ok "Backup checksums verified"
 
     while read -r hash file_name; do
         [[ -n "${hash:-}" && -n "${file_name:-}" ]] || continue
@@ -197,6 +242,7 @@ for i in "${!original_paths[@]}"; do
     disk_format="$(awk -F': ' '/^file format:/ {print $2; exit}' <<< "$disk_info")"
     disk_formats+=("$disk_format")
     if [[ "$disk_format" == "qcow2" ]]; then
+        log_info "Checking $backup_file with qemu-img check (reads the whole image, may take minutes)..."
         if ! check_output="$(sudo qemu-img check "$backup_file" 2>&1)"; then
             printf '%s\n' "$check_output" >&2
             die "qemu-img check failed for $backup_file"
@@ -209,6 +255,13 @@ for i in "${!original_paths[@]}"; do
         die "Not enough free space in $dest_dir: need ${needed_kb} KiB, available ${avail_kb} KiB"
     fi
 done
+
+if $vm_defined; then
+    if ! stop_vm_if_running "$vm_name"; then
+        vm_state="$(virsh_cmd domstate "$vm_name" 2>/dev/null || printf 'unknown')"
+        die "VM '$vm_name' must be shut off (current state: $vm_state)"
+    fi
+fi
 
 timestamp="$(date '+%Y%m%d.%H%M%S')"
 declare -a previous_paths=()
@@ -224,12 +277,15 @@ for i in "${!original_paths[@]}"; do
         die "rsync failed while restoring $original_path"
     fi
     if [[ -n "$expected_hash" ]]; then
+        log_info "Verifying restored $backup_name with sha256sum (reads the whole image, may take minutes)..."
         temp_hash="$(sudo sha256sum -- "$temp_path" | awk '{print $1}')"
         if [[ "$temp_hash" != "$expected_hash" ]]; then
             sudo rm -f -- "$temp_path"
             die "Checksum mismatch after copy for $original_path"
         fi
+        log_ok "Checksum verified for $original_path"
     elif [[ "${disk_formats[$i]}" == "qcow2" ]]; then
+        log_info "Checking $temp_path with qemu-img check (reads the whole image, may take minutes)..."
         if ! check_output="$(sudo qemu-img check "$temp_path" 2>&1)"; then
             sudo rm -f -- "$temp_path"
             printf '%s\n' "$check_output" >&2
@@ -252,8 +308,26 @@ if [[ "$vm_defined" == false ]]; then
 fi
 
 log_ok "Restore complete for VM '$vm_name'"
-printf 'Next step: sudo virsh -c %s start %s\n' "$VIRSH_URI" "$vm_name"
 if ((${#previous_paths[@]} > 0)); then
     printf 'Previous disks kept as:\n'
     printf '  %s\n' "${previous_paths[@]}"
+fi
+
+started=false
+if command -v fzf > /dev/null 2>&1; then
+    if ! answer="$(printf 'No\nYes\n' | fzf --prompt "Start VM '$vm_name' now? ")"; then
+        answer="No"
+    fi
+    if [[ "$answer" == "Yes" ]]; then
+        log_info "Starting VM '$vm_name'..."
+        if virsh_cmd start "$vm_name"; then
+            log_ok "VM '$vm_name' started"
+            started=true
+        else
+            printf 'ERROR: failed to start VM %s\n' "$vm_name" >&2
+        fi
+    fi
+fi
+if [[ "$started" == false ]]; then
+    printf 'Next step: sudo virsh -c %s start %s\n' "$VIRSH_URI" "$vm_name"
 fi
