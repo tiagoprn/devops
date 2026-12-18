@@ -3,7 +3,11 @@
 # offline-restore.sh - restore a KVM VM from an offline-backup.sh backup
 #
 # Usage:
-#   ./offline-restore.sh -n <VM_NAME> -b <BACKUP_DIR>
+#   ./offline-restore.sh [-n <VM_NAME>] [-b <BACKUP_DIR>]
+#
+# Without -b, fzf selects a backup; without -n and -b, fzf selects among all
+# backups under $BACKUP_MOUNT. Without -n but with -b, the VM name is read
+# from config.xml.
 #
 # The VM must be shut off (or undefined). Every disk listed in the backup's
 # disks.list is verified, copied to a temporary file in its original directory,
@@ -17,6 +21,7 @@
 set -euo pipefail
 
 readonly SCRIPT_NAME="${0##*/}"
+readonly BACKUP_MOUNT="${BACKUP_MOUNT:-/media/temp}"
 readonly VIRSH_URI="qemu:///system"
 readonly SPACE_RESERVE_KB=102400
 
@@ -25,7 +30,8 @@ virsh_cmd() {
 }
 
 usage() {
-    printf 'Usage: %s -n <VM_NAME> -b <BACKUP_DIR>\n' "$SCRIPT_NAME"
+    printf 'Usage: %s [-n <VM_NAME>] [-b <BACKUP_DIR>]\n' "$SCRIPT_NAME"
+    printf 'Without -b, fzf selects a backup directory.\n'
     printf 'Example: %s -n centos7-02 -b /media/temp/centos7-02/20261218.093000.initial\n' \
         "$SCRIPT_NAME"
 }
@@ -41,6 +47,37 @@ log_ok() {
 die() {
     printf 'ERROR: %s\n' "$*" >&2
     exit 1
+}
+
+select_backup_with_fzf() {
+    local backups_root="$1"
+    local selected
+    command -v fzf > /dev/null 2>&1 || die "Missing -b parameter and fzf is not installed"
+    [[ -d "$backups_root" ]] || die "Backups directory not found: $backups_root"
+    if ! selected="$(
+        find "$backups_root" -mindepth 1 -maxdepth 1 -type d -printf '%f\n' | sort -r |
+            fzf --prompt "Select backup in $backups_root: "
+    )"; then
+        die "No backup selected"
+    fi
+    [[ -n "$selected" ]] || die "No backup selected"
+    printf '%s/%s\n' "$backups_root" "$selected"
+}
+
+select_any_backup_with_fzf() {
+    local selected
+    command -v fzf > /dev/null 2>&1 || die "Missing -n and -b parameters and fzf is not installed"
+    if ! selected="$(
+        find "$BACKUP_MOUNT" -mindepth 2 -maxdepth 2 -type d 2> /dev/null |
+            while IFS= read -r dir; do
+                [[ -f "$dir/config.xml" ]] || continue
+                printf '%s\n' "${dir#"$BACKUP_MOUNT"/}"
+            done | sort -r | fzf --prompt 'Select VM backup to restore: '
+    )"; then
+        die "No backup selected"
+    fi
+    [[ -n "$selected" ]] || die "No backup selected"
+    printf '%s\n' "$selected"
 }
 
 restore_started=false
@@ -72,14 +109,20 @@ while getopts ':n:b:h' option; do
     esac
 done
 
-[[ -n "$vm_name" ]] || {
-    usage >&2
-    die "Missing -n parameter"
-}
-[[ -n "$backup_dir" ]] || {
-    usage >&2
-    die "Missing -b parameter"
-}
+if [[ -z "$vm_name" && -z "$backup_dir" ]]; then
+    selected_backup="$(select_any_backup_with_fzf)"
+    vm_name="${selected_backup%%/*}"
+    backup_dir="${BACKUP_MOUNT}/${selected_backup}"
+elif [[ -z "$backup_dir" ]]; then
+    backup_dir="$(select_backup_with_fzf "${BACKUP_MOUNT}/${vm_name}")"
+elif [[ -z "$vm_name" ]]; then
+    [[ -d "$backup_dir" ]] || die "Backup directory not found: $backup_dir"
+    [[ -f "$backup_dir/config.xml" ]] || die "Backup is missing config.xml: $backup_dir"
+    vm_name="$(sed -nE 's|.*<name>([^<]+)</name>.*|\1|p' "$backup_dir/config.xml" | head -1)"
+    [[ -n "$vm_name" ]] || die "Could not derive VM name from $backup_dir/config.xml; pass -n"
+fi
+[[ -n "$vm_name" ]] || die "Missing -n parameter"
+[[ -n "$backup_dir" ]] || die "Missing -b parameter"
 [[ "$vm_name" =~ ^[A-Za-z0-9._-]+$ ]] || die "Invalid VM name: $vm_name"
 [[ -d "$backup_dir" ]] || die "Backup directory not found: $backup_dir"
 backup_dir="$(cd -- "$backup_dir" && pwd)"

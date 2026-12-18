@@ -3,7 +3,9 @@
 # offline-backup.sh - full offline backup of a KVM VM (config + disks)
 #
 # Usage:
-#   ./offline-backup.sh -n <VM_NAME> [-s <BACKUP_SUFFIX>]
+#   ./offline-backup.sh [-n <VM_NAME>] [-s <BACKUP_SUFFIX>]
+#
+# Without -n, the VM is selected interactively with fzf.
 #
 # Requirements:
 #   - The VM must be shut off.
@@ -28,7 +30,8 @@ virsh_cmd() {
 }
 
 usage() {
-    printf 'Usage: %s -n <VM_NAME> [-s <BACKUP_SUFFIX>]\n' "$SCRIPT_NAME"
+    printf 'Usage: %s [-n <VM_NAME>] [-s <BACKUP_SUFFIX>]\n' "$SCRIPT_NAME"
+    printf 'Without -n, the VM is selected with fzf.\n'
     printf 'Example: %s -n centos7-02 -s initial-backup\n' "$SCRIPT_NAME"
 }
 
@@ -43,6 +46,24 @@ log_ok() {
 die() {
     printf 'ERROR: %s\n' "$*" >&2
     exit 1
+}
+
+select_vm_with_fzf() {
+    local vm_line
+    command -v fzf > /dev/null 2>&1 || die "Missing -n parameter and fzf is not installed"
+    if ! vm_line="$(
+        virsh_cmd list --all | awk '
+            NR > 2 && NF >= 3 {
+                state = $3
+                for (i = 4; i <= NF; i++) state = state " " $i
+                printf "%-24s %s\n", $2, state
+            }' |
+            fzf --prompt 'Select VM to back up: '
+    )"; then
+        die "No VM selected"
+    fi
+    [[ -n "$vm_line" ]] || die "No VM selected"
+    awk '{print $1}' <<< "$vm_line"
 }
 
 vm_name=""
@@ -74,10 +95,9 @@ while getopts ':n:s:h' option; do
     esac
 done
 
-[[ -n "$vm_name" ]] || {
-    usage >&2
-    die "Missing -n parameter"
-}
+if [[ -z "$vm_name" ]]; then
+    vm_name="$(select_vm_with_fzf)"
+fi
 [[ "$vm_name" =~ ^[A-Za-z0-9._-]+$ ]] || die "Invalid VM name: $vm_name"
 [[ -z "$backup_suffix" || "$backup_suffix" =~ ^[A-Za-z0-9._-]+$ ]] ||
     die "Invalid backup suffix: $backup_suffix"
