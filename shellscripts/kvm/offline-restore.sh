@@ -1,0 +1,216 @@
+#!/usr/bin/env bash
+# =============================================================================
+# offline-restore.sh - restore a KVM VM from an offline-backup.sh backup
+#
+# Usage:
+#   ./offline-restore.sh -n <VM_NAME> -b <BACKUP_DIR>
+#
+# The VM must be shut off (or undefined). Every disk listed in the backup's
+# disks.list is verified, copied to a temporary file in its original directory,
+# verified again, and only then swapped in. The previous disk is kept as
+# <path>.pre-restore.<timestamp> instead of being overwritten or deleted.
+#
+# Backups from the older layout (config.xml + disk images, no disks.list) are
+# also accepted; their disks come from config.xml and have no stored checksums.
+# =============================================================================
+
+set -euo pipefail
+
+readonly SCRIPT_NAME="${0##*/}"
+readonly VIRSH_URI="qemu:///system"
+readonly SPACE_RESERVE_KB=102400
+
+virsh_cmd() {
+    sudo virsh -c "$VIRSH_URI" "$@"
+}
+
+usage() {
+    printf 'Usage: %s -n <VM_NAME> -b <BACKUP_DIR>\n' "$SCRIPT_NAME"
+    printf 'Example: %s -n centos7-02 -b /media/temp/centos7-02/20261218.093000.initial\n' \
+        "$SCRIPT_NAME"
+}
+
+log_info() {
+    printf '==> %s\n' "$*"
+}
+
+log_ok() {
+    printf 'OK: %s\n' "$*"
+}
+
+die() {
+    printf 'ERROR: %s\n' "$*" >&2
+    exit 1
+}
+
+restore_started=false
+cleanup_on_error() {
+    local exit_code=$?
+    if ((exit_code != 0)) && $restore_started; then
+        printf 'ERROR: restore incomplete; any .pre-restore.* files remain the original disks\n' >&2
+    fi
+    exit "$exit_code"
+}
+trap cleanup_on_error EXIT
+
+vm_name=""
+backup_dir=""
+
+while getopts ':n:b:h' option; do
+    case "$option" in
+    n) vm_name="$OPTARG" ;;
+    b) backup_dir="$OPTARG" ;;
+    h)
+        usage
+        exit 0
+        ;;
+    :) die "Option -$OPTARG requires an argument" ;;
+    \?)
+        usage >&2
+        die "Unknown option: -$OPTARG"
+        ;;
+    esac
+done
+
+[[ -n "$vm_name" ]] || {
+    usage >&2
+    die "Missing -n parameter"
+}
+[[ -n "$backup_dir" ]] || {
+    usage >&2
+    die "Missing -b parameter"
+}
+[[ "$vm_name" =~ ^[A-Za-z0-9._-]+$ ]] || die "Invalid VM name: $vm_name"
+[[ -d "$backup_dir" ]] || die "Backup directory not found: $backup_dir"
+backup_dir="$(cd -- "$backup_dir" && pwd)"
+[[ -f "$backup_dir/config.xml" ]] || die "Backup is missing config.xml: $backup_dir"
+
+log_info "Validating VM '$vm_name'..."
+vm_defined=false
+if virsh_cmd dominfo "$vm_name" > /dev/null 2>&1; then
+    vm_defined=true
+    vm_state="$(virsh_cmd domstate "$vm_name")"
+    [[ "$vm_state" == "shut off" ]] ||
+        die "VM '$vm_name' must be shut off (current state: $vm_state)"
+fi
+
+declare -a original_paths=()
+declare -a backup_names=()
+declare -A expected_hashes=()
+
+if [[ -f "$backup_dir/disks.list" ]]; then
+    [[ -f "$backup_dir/backup.complete" ]] ||
+        die "Backup is incomplete (missing backup.complete): $backup_dir"
+    [[ -s "$backup_dir/disks.list" ]] || die "Backup lists no disks: $backup_dir"
+    [[ -f "$backup_dir/sha256sums" ]] || die "Backup is missing sha256sums: $backup_dir"
+
+    log_info "Verifying backup checksums..."
+    if ! (cd -- "$backup_dir" && sudo sha256sum --quiet -c sha256sums); then
+        die "Backup checksum verification failed: $backup_dir"
+    fi
+
+    while read -r hash file_name; do
+        [[ -n "${hash:-}" && -n "${file_name:-}" ]] || continue
+        expected_hashes["${file_name#\*}"]="$hash"
+    done < "$backup_dir/sha256sums"
+
+    while IFS=$'\t' read -r original_path backup_name; do
+        [[ -n "$original_path" && -n "$backup_name" ]] || continue
+        original_paths+=("$original_path")
+        backup_names+=("$backup_name")
+    done < "$backup_dir/disks.list"
+else
+    log_info "Legacy backup layout: deriving disks from config.xml (no checksums)"
+    while IFS= read -r original_path; do
+        [[ -n "$original_path" ]] || continue
+        backup_name="$(basename -- "$original_path")"
+        [[ -f "$backup_dir/$backup_name" ]] || continue
+        original_paths+=("$original_path")
+        backup_names+=("$backup_name")
+    done < <(
+        grep -oE "source file=['\"][^'\"]+['\"]" "$backup_dir/config.xml" |
+            sed -E "s/.*file=['\"]//; s/['\"]$//" |
+            grep '\.qcow2$' || true
+    )
+fi
+
+((${#original_paths[@]} > 0)) || die "No disks found in backup: $backup_dir"
+
+declare -a disk_formats=()
+log_info "Validating disks and destination space..."
+for i in "${!original_paths[@]}"; do
+    original_path="${original_paths[$i]}"
+    backup_name="${backup_names[$i]}"
+    backup_file="${backup_dir}/${backup_name}"
+    [[ -f "$backup_file" ]] || die "Backup disk file missing: $backup_file"
+    if [[ -f "$backup_dir/disks.list" && -z "${expected_hashes[$backup_name]:-}" ]]; then
+        die "No checksum recorded for $backup_name"
+    fi
+    dest_dir="$(dirname -- "$original_path")"
+    [[ -d "$dest_dir" ]] || die "Destination directory not found: $dest_dir"
+    if ! disk_info="$(sudo qemu-img info -- "$backup_file" 2>&1)"; then
+        die "Failed to inspect backup disk ${backup_file}: ${disk_info}"
+    fi
+    disk_format="$(awk -F': ' '/^file format:/ {print $2; exit}' <<< "$disk_info")"
+    disk_formats+=("$disk_format")
+    if [[ "$disk_format" == "qcow2" ]]; then
+        if ! check_output="$(sudo qemu-img check "$backup_file" 2>&1)"; then
+            printf '%s\n' "$check_output" >&2
+            die "qemu-img check failed for $backup_file"
+        fi
+    fi
+    needed_kb="$(du -sk -- "$backup_file" | awk '{print $1}')"
+    needed_kb=$((needed_kb + SPACE_RESERVE_KB))
+    avail_kb="$(df -Pk "$dest_dir" | awk 'NR == 2 {print $4}')"
+    if ((avail_kb < needed_kb)); then
+        die "Not enough free space in $dest_dir: need ${needed_kb} KiB, available ${avail_kb} KiB"
+    fi
+done
+
+timestamp="$(date '+%Y%m%d.%H%M%S')"
+declare -a previous_paths=()
+restore_started=true
+for i in "${!original_paths[@]}"; do
+    original_path="${original_paths[$i]}"
+    backup_name="${backup_names[$i]}"
+    backup_file="${backup_dir}/${backup_name}"
+    expected_hash="${expected_hashes[$backup_name]:-}"
+    temp_path="${original_path}.restore-tmp.${timestamp}"
+    log_info "Restoring $backup_name -> $original_path"
+    if ! sudo rsync -aS --progress -- "$backup_file" "$temp_path"; then
+        die "rsync failed while restoring $original_path"
+    fi
+    if [[ -n "$expected_hash" ]]; then
+        temp_hash="$(sudo sha256sum -- "$temp_path" | awk '{print $1}')"
+        if [[ "$temp_hash" != "$expected_hash" ]]; then
+            sudo rm -f -- "$temp_path"
+            die "Checksum mismatch after copy for $original_path"
+        fi
+    elif [[ "${disk_formats[$i]}" == "qcow2" ]]; then
+        if ! check_output="$(sudo qemu-img check "$temp_path" 2>&1)"; then
+            sudo rm -f -- "$temp_path"
+            printf '%s\n' "$check_output" >&2
+            die "qemu-img check failed after copy for $temp_path"
+        fi
+    fi
+    if [[ -e "$original_path" ]]; then
+        previous_path="${original_path}.pre-restore.${timestamp}"
+        sudo mv -- "$original_path" "$previous_path"
+        previous_paths+=("$previous_path")
+        log_ok "Previous disk kept at $previous_path"
+    fi
+    sudo mv -- "$temp_path" "$original_path"
+    log_ok "Restored $original_path"
+done
+
+if [[ "$vm_defined" == false ]]; then
+    log_info "Defining libvirt VM from $backup_dir/config.xml..."
+    virsh_cmd define "$backup_dir/config.xml" > /dev/null || die "Restored disks, but virsh define failed"
+fi
+
+log_ok "Restore complete for VM '$vm_name'"
+printf 'Next step: sudo virsh -c %s start %s\n' "$VIRSH_URI" "$vm_name"
+if ((${#previous_paths[@]} > 0)); then
+    printf 'Previous disks kept as:\n'
+    printf '  %s\n' "${previous_paths[@]}"
+fi
