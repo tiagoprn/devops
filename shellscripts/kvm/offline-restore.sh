@@ -253,6 +253,7 @@ fi
 [[ -d "$backup_dir" ]] || die "Backup directory not found: $backup_dir"
 backup_dir="$(cd -- "$backup_dir" && pwd)"
 [[ -f "$backup_dir/config.xml" ]] || die "Backup is missing config.xml: $backup_dir"
+log_info "Selected backup for VM '$vm_name': $backup_dir"
 
 report_file="${backup_dir}/restore-reports.log"
 report_run_stamp="$(date '+%Y%m%d.%H%M%S')"
